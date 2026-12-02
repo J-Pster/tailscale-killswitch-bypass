@@ -61,7 +61,7 @@ The VPN table id can change between connections, and the rules must disappear wh
 Requirements: Linux with systemd, `iproute2`, and Tailscale installed.
 
 ```bash
-git clone <this repo>
+git clone https://github.com/J-Pster/tailscale-killswitch-bypass.git
 cd tailscale-killswitch-bypass
 ./install.sh
 ```
