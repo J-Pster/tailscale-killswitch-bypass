@@ -1,0 +1,17 @@
+# Settings for tailscale-killswitch-bypass.
+# Installed to /etc/default/tailscale-killswitch-bypass.
+# Restart the service after editing: sudo systemctl restart tailscale-killswitch-bypass
+
+# Regex for the VPN interface name. The routing table whose default route uses
+# a matching interface is treated as the VPN table.
+#TSKB_VPN_IFACE='^(proton|wg|nordlynx|mullvad|pvpn-|tun)'
+
+# Force a routing table id instead of detecting it.
+#TSKB_TABLE=
+
+# Seconds between checks.
+#TSKB_INTERVAL=3
+
+# ip rule priorities. Both must be lower than Tailscale's 5210.
+#TSKB_PRIO_LOCAL=5200
+#TSKB_PRIO_VPN=5201

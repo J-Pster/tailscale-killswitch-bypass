@@ -1,0 +1,146 @@
+#!/bin/bash
+# tailscale-killswitch-bypass
+#
+# Lets Tailscale run alongside a VPN whose kill switch is on (Proton VPN's
+# Linux app, and other WireGuard-style VPNs that use policy routing).
+#
+# Why it is needed:
+#   tailscaled marks its own packets with fwmark 0x80000 so they skip
+#   Tailscale's routes, and its ip rule 5210 sends them to the "main" table.
+#   A routing-based kill switch puts a blackhole default route in "main"
+#   (Proton uses a dummy interface, pvpnksintrf0), while normal traffic reaches
+#   the VPN through a separate policy-routing table. So everything works except
+#   Tailscale's own traffic, which is dropped: `tailscale up` hangs and the
+#   machine shows as offline.
+#
+# What it does:
+#   While the VPN is up it adds two ip rules just before Tailscale's:
+#     PRIO_LOCAL: fwmark 0x80000 -> main, ignoring default routes (LAN, VPN endpoint)
+#     PRIO_VPN:   fwmark 0x80000 -> the VPN's routing table
+#   so Tailscale's traffic goes through the VPN tunnel. When the VPN goes down
+#   the rules are removed. The kill switch itself is never touched.
+#
+# Usage:
+#   tailscale-killswitch-bypass          run as a daemon (what the service does)
+#   tailscale-killswitch-bypass status   show what it detects and which rules exist
+#   tailscale-killswitch-bypass once     apply the rules once and exit
+#   tailscale-killswitch-bypass clean    remove the rules and exit
+#
+# Settings (environment, or /etc/default/tailscale-killswitch-bypass):
+#   TSKB_VPN_IFACE   regex for the VPN interface name
+#                    (default: ^(proton|wg|nordlynx|mullvad|pvpn-|tun))
+#   TSKB_TABLE       force a routing table id instead of detecting it
+#   TSKB_INTERVAL    seconds between checks (default: 3)
+#   TSKB_PRIO_LOCAL  ip rule priority for the local rule (default: 5200)
+#   TSKB_PRIO_VPN    ip rule priority for the VPN rule (default: 5201)
+#                    Both must be lower than Tailscale's 5210.
+
+set -u
+
+CONFIG=/etc/default/tailscale-killswitch-bypass
+# shellcheck source=/dev/null
+[ -r "$CONFIG" ] && . "$CONFIG"
+
+VPN_IFACE=${TSKB_VPN_IFACE:-'^(proton|wg|nordlynx|mullvad|pvpn-|tun)'}
+FORCED_TABLE=${TSKB_TABLE:-}
+INTERVAL=${TSKB_INTERVAL:-3}
+PRIO_LOCAL=${TSKB_PRIO_LOCAL:-5200}
+PRIO_VPN=${TSKB_PRIO_VPN:-5201}
+TS_MARK=0x80000/0xff0000
+TAG=tailscale-killswitch-bypass
+
+if [ "$PRIO_LOCAL" -ge 5210 ] || [ "$PRIO_VPN" -ge 5210 ]; then
+    echo "$TAG: priorities must be lower than Tailscale's 5210" >&2
+    exit 1
+fi
+
+log() { logger -t "$TAG" -- "$*" 2>/dev/null; [ -t 1 ] && echo "$*"; }
+
+# Prints the id of the routing table that holds the VPN's default route.
+vpn_table() {
+    local fam=$1 tbl dev
+    if [ -n "$FORCED_TABLE" ]; then
+        echo "$FORCED_TABLE"
+        return
+    fi
+    for tbl in $(ip "$fam" rule list | sed -nE 's/.* lookup ([0-9]+).*/\1/p' | sort -u); do
+        case $tbl in 52|253|254|255) continue ;; esac   # Tailscale, default, main, local
+        dev=$(ip "$fam" route show table "$tbl" default 2>/dev/null | sed -nE 's/.* dev ([^ ]+).*/\1/p' | head -1)
+        if [ -n "$dev" ] && [[ $dev =~ $VPN_IFACE ]]; then
+            echo "$tbl"
+            return
+        fi
+    done
+}
+
+has_rule() { ip "$1" rule list pref "$2" 2>/dev/null | grep -q .; }
+
+remove_rules() {
+    ip "$1" rule del pref "$PRIO_VPN" 2>/dev/null
+    ip "$1" rule del pref "$PRIO_LOCAL" 2>/dev/null
+}
+
+apply() {
+    local fam=$1 name=IPv${1#-} tbl cur
+    tbl=$(vpn_table "$fam")
+    if [ -n "$tbl" ]; then
+        has_rule "$fam" "$PRIO_LOCAL" || \
+            ip "$fam" rule add pref "$PRIO_LOCAL" fwmark "$TS_MARK" lookup main suppress_prefixlength 0
+        cur=$(ip "$fam" rule list pref "$PRIO_VPN" 2>/dev/null | sed -nE 's/.* lookup ([0-9]+).*/\1/p')
+        if [ "$cur" != "$tbl" ]; then
+            ip "$fam" rule del pref "$PRIO_VPN" 2>/dev/null
+            ip "$fam" rule add pref "$PRIO_VPN" fwmark "$TS_MARK" lookup "$tbl"
+            log "$name: VPN found (table $tbl), Tailscale traffic now goes through it"
+        fi
+    elif has_rule "$fam" "$PRIO_VPN" || has_rule "$fam" "$PRIO_LOCAL"; then
+        remove_rules "$fam"
+        log "$name: VPN down, rules removed"
+    fi
+}
+
+status() {
+    local fam tbl
+    for fam in -4 -6; do
+        tbl=$(vpn_table "$fam")
+        echo "IPv${fam#-}: VPN table: ${tbl:-not found (VPN off, or interface not matching $VPN_IFACE)}"
+        ip "$fam" rule list pref "$PRIO_LOCAL" | sed 's/^/  /'
+        ip "$fam" rule list pref "$PRIO_VPN" | sed 's/^/  /'
+    done
+}
+
+need_root() {
+    if [ "$(id -u)" -ne 0 ]; then
+        echo "$TAG: run as root (sudo)" >&2
+        exit 1
+    fi
+}
+
+case ${1:-run} in
+    status)
+        status
+        ;;
+    once)
+        need_root
+        apply -4; apply -6
+        ;;
+    clean)
+        need_root
+        remove_rules -4; remove_rules -6
+        ;;
+    run)
+        need_root
+        trap 'remove_rules -4; remove_rules -6; exit 0' TERM INT
+        while true; do
+            apply -4
+            apply -6
+            sleep "$INTERVAL" & wait $!
+        done
+        ;;
+    -h|--help|help)
+        sed -n '2,/^$/s/^# \{0,1\}//p' "$0"
+        ;;
+    *)
+        echo "usage: $TAG [run|status|once|clean|help]" >&2
+        exit 2
+        ;;
+esac

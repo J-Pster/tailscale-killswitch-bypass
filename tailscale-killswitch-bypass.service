@@ -1,0 +1,12 @@
+[Unit]
+Description=Let Tailscale traffic through a VPN kill switch by routing it inside the VPN tunnel
+After=network.target tailscaled.service
+
+[Service]
+ExecStart=/usr/local/sbin/tailscale-killswitch-bypass run
+ExecStopPost=/usr/local/sbin/tailscale-killswitch-bypass clean
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
